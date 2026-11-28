@@ -29,6 +29,8 @@ const DEFAULT_NOTE_LENGTH: f64 = 1.0;
 const TAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TAP_INTERVALS: usize = 4;
 const HISTORY_LIMIT: usize = 100;
+const ICON_VOLUME: &str = "\u{E767}";
+const ICON_MUTE: &str = "\u{E74F}";
 
 const BG: u32 = 0x0D1015;
 const PANEL: u32 = 0x151922;
@@ -977,11 +979,14 @@ impl DawApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .font_family("Segoe MDL2 Assets")
+                            .text_size(px(14.0))
                             .text_color(rgb(if muted { RED } else { TEXT_MUTED }))
                             .cursor_pointer()
-                            .hover(|this| this.bg(rgb(0x2A3140)))
-                            .child("M")
+                            .hover(move |this| {
+                                this.bg(rgb(if muted { 0x4A2A25 } else { 0x2A3140 }))
+                            })
+                            .child(if muted { ICON_MUTE } else { ICON_VOLUME })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.toggle_mute(index, cx);
                             })),
