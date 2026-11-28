@@ -28,6 +28,7 @@ const SNAP: f64 = 0.25;
 const DEFAULT_NOTE_LENGTH: f64 = 1.0;
 const TAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TAP_INTERVALS: usize = 4;
+const HISTORY_LIMIT: usize = 100;
 
 const BG: u32 = 0x0D1015;
 const PANEL: u32 = 0x151922;
@@ -38,7 +39,7 @@ const TEXT_MUTED: u32 = 0x8B95A8;
 const GREEN: u32 = 0x45C486;
 const RED: u32 = 0xE06C5F;
 
-actions!(easy_daw, [TogglePlayback]);
+actions!(easy_daw, [TogglePlayback, Undo, Redo]);
 
 #[derive(Clone, Copy)]
 enum ButtonKind {
@@ -113,6 +114,44 @@ impl TapTempo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct EditSnapshot {
+    tracks: Vec<Vec<Note>>,
+    bpm: f64,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+}
+
+impl EditHistory {
+    fn record(&mut self, before: EditSnapshot, current: &EditSnapshot) {
+        if before == *current {
+            return;
+        }
+
+        self.undo_stack.push(before);
+        if self.undo_stack.len() > HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self, current: &EditSnapshot) -> Option<EditSnapshot> {
+        let target = self.undo_stack.pop()?;
+        self.redo_stack.push(current.clone());
+        Some(target)
+    }
+
+    fn redo(&mut self, current: &EditSnapshot) -> Option<EditSnapshot> {
+        let target = self.redo_stack.pop()?;
+        self.undo_stack.push(current.clone());
+        Some(target)
+    }
+}
+
 struct DawApp {
     engine: EngineHandle,
     tracks: Vec<Track>,
@@ -120,6 +159,8 @@ struct DawApp {
     selected_note: Option<usize>,
     bpm: f64,
     tap_tempo: TapTempo,
+    history: EditHistory,
+    pending_edit: Option<EditSnapshot>,
     playing: bool,
     position: f64,
     octave_shift: i32,
@@ -166,6 +207,8 @@ impl DawApp {
             selected_note: None,
             bpm: DEFAULT_BPM,
             tap_tempo: TapTempo::default(),
+            history: EditHistory::default(),
+            pending_edit: None,
             playing: false,
             position: 0.0,
             octave_shift: 0,
@@ -306,14 +349,84 @@ impl DawApp {
         self.engine.set_bpm(self.bpm);
     }
 
+    fn edit_snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            tracks: self
+                .tracks
+                .iter()
+                .map(|track| track.notes.clone())
+                .collect(),
+            bpm: self.bpm,
+        }
+    }
+
+    fn begin_edit(&mut self) {
+        if self.pending_edit.is_none() {
+            self.pending_edit = Some(self.edit_snapshot());
+        }
+    }
+
+    fn finish_edit(&mut self) {
+        let Some(before) = self.pending_edit.take() else {
+            return;
+        };
+        let current = self.edit_snapshot();
+        self.history.record(before, &current);
+    }
+
+    fn restore_edit(&mut self, snapshot: EditSnapshot) {
+        let EditSnapshot { tracks, bpm } = snapshot;
+        self.drag = None;
+        self.selected_note = None;
+        self.pending_edit = None;
+
+        for (track, notes) in self.tracks.iter_mut().zip(tracks) {
+            track.notes = notes;
+        }
+        for (index, track) in self.tracks.iter().enumerate() {
+            self.engine.set_notes(index, track.notes.clone());
+        }
+        self.set_bpm(bpm);
+    }
+
+    fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        self.finish_edit();
+        let current = self.edit_snapshot();
+        if let Some(snapshot) = self.history.undo(&current) {
+            self.restore_edit(snapshot);
+            self.status = Some("Undid last edit".to_string());
+        } else {
+            self.status = Some("Nothing to undo".to_string());
+        }
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    fn redo_edit(&mut self, cx: &mut Context<Self>) {
+        self.finish_edit();
+        let current = self.edit_snapshot();
+        if let Some(snapshot) = self.history.redo(&current) {
+            self.restore_edit(snapshot);
+            self.status = Some("Redid last edit".to_string());
+        } else {
+            self.status = Some("Nothing to redo".to_string());
+        }
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn adjust_bpm(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.begin_edit();
         self.set_bpm(self.bpm + delta);
+        self.finish_edit();
         cx.notify();
     }
 
     fn tap_bpm(&mut self, cx: &mut Context<Self>) {
         if let Some(bpm) = self.tap_tempo.tap(Instant::now()) {
+            self.begin_edit();
             self.set_bpm((bpm * 10.0).round() / 10.0);
+            self.finish_edit();
             self.status = Some(format!("Tap tempo · {:.1} BPM", self.bpm));
         } else {
             self.status = Some("Tap again to set BPM".to_string());
@@ -451,10 +564,12 @@ impl DawApp {
 
         if event.button == MouseButton::Right {
             if let Some(index) = self.note_at(beat, pitch) {
+                self.begin_edit();
                 self.tracks[self.selected].notes.remove(index);
                 self.selected_note = None;
                 self.drag = None;
                 self.set_notes(self.selected);
+                self.finish_edit();
                 cx.notify();
             }
             return;
@@ -465,6 +580,7 @@ impl DawApp {
         }
 
         if let Some(index) = self.note_at(beat, pitch) {
+            self.begin_edit();
             self.selected_note = Some(index);
             let note = self.tracks[self.selected].notes[index];
             let Some(bounds) = *self.grid_bounds.borrow() else {
@@ -482,6 +598,7 @@ impl DawApp {
             return;
         }
 
+        self.begin_edit();
         let start = snap(beat).clamp(0.0, LOOP_BEATS - SNAP);
         let length = DEFAULT_NOTE_LENGTH.clamp(SNAP, LOOP_BEATS - start);
         let note = Note::new(start, length, pitch.clamp(0, 127) as u8);
@@ -548,7 +665,10 @@ impl DawApp {
             cx.notify();
             return;
         }
-        if self.drag.take().is_some() {
+
+        let was_dragging = self.drag.take().is_some();
+        self.finish_edit();
+        if was_dragging {
             cx.notify();
         }
     }
@@ -628,6 +748,18 @@ impl DawApp {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(small_button("undo", "UNDO", cx, |this, cx| {
+                                this.undo_edit(cx)
+                            }))
+                            .child(small_button("redo", "REDO", cx, |this, cx| {
+                                this.redo_edit(cx)
+                            })),
+                    )
                     .child(action_button(
                         "transport-toggle",
                         play_label,
@@ -1454,7 +1586,7 @@ impl DawApp {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("SPACE play/stop · click grid to compose · 4 bar loop"),
+                    .child("SPACE play/stop · Ctrl+Z undo · Ctrl+Shift+Z redo"),
             )
             .child(
                 div()
@@ -1482,6 +1614,12 @@ impl Render for DawApp {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| {
                 this.toggle_play(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                this.undo_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                this.redo_edit(cx);
             }))
             .size_full()
             .flex()
@@ -1873,7 +2011,12 @@ fn vendor_or_fallback(vendor: &str) -> &str {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        cx.bind_keys([KeyBinding::new("space", TogglePlayback, None)]);
+        cx.bind_keys([
+            KeyBinding::new("space", TogglePlayback, None),
+            KeyBinding::new("ctrl-z", Undo, None),
+            KeyBinding::new("ctrl-shift-z", Redo, None),
+            KeyBinding::new("ctrl-y", Redo, None),
+        ]);
         cx.on_window_closed(|cx| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1440.0), px(860.0)), cx);
@@ -1954,5 +2097,25 @@ mod tests {
 
         assert_eq!(note_drag_mode(note, 250.0, grid_width), DragMode::Move);
         assert_eq!(note_drag_mode(note, 295.0, grid_width), DragMode::Resize);
+    }
+
+    #[test]
+    fn edit_history_records_and_replays_changes() {
+        let initial = EditSnapshot {
+            tracks: vec![vec![Note::new(0.0, 1.0, 60)]],
+            bpm: DEFAULT_BPM,
+        };
+        let edited = EditSnapshot {
+            tracks: vec![vec![Note::new(1.0, 1.0, 64)]],
+            bpm: 140.0,
+        };
+        let mut history = EditHistory::default();
+
+        history.record(initial.clone(), &initial);
+        assert!(history.undo(&initial).is_none());
+
+        history.record(initial.clone(), &edited);
+        assert_eq!(history.undo(&edited), Some(initial.clone()));
+        assert_eq!(history.redo(&initial), Some(edited));
     }
 }
