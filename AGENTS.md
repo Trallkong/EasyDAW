@@ -8,6 +8,7 @@ This is a Windows desktop, single-binary Rust 2024 project. Plugin hosting suppo
 cargo run --release
 cargo run --release -- "C:\VST\Instrument_x64.dll"  # auto-load on track 1
 cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test synth_renders_note_energy               # one focused unit test
 ```
@@ -25,7 +26,7 @@ The test returns without exercising a plugin if the variable is unset, and asser
 
 ## Code boundaries and invariants
 
-- `src/main.rs` contains the GPUI entrypoint, all UI/piano-roll interaction, and demo tracks. `src/engine.rs` contains the audio engine, synth, VST host, and all tests; there is no library target.
+- `src/main.rs` contains the GPUI entrypoint, all UI/piano-roll interaction, demo tracks, and tap-tempo state/tests. `src/engine.rs` contains the audio engine, synth, VST host, and audio tests; there is no library target.
 - Preserve thread ownership: the `easy-daw-engine` thread exclusively owns and calls VST instances. The cpal device callback only drains the shared stereo sample queue; the UI sends crossbeam commands and reads transport atomics. Do not move plugin loading, processing, or parameter calls into the UI or cpal callback.
 - The engine thread initializes a Windows COM apartment for VSTs and uninitializes it on shutdown. Any new thread that touches plugins needs the same COM lifecycle.
 - Note edits resend the entire track through `EngineHandle::set_notes`; replacing notes, stopping, seeking, muting, changing instruments, and loop wrap use all-notes-off paths to prevent stuck voices. Play preserves a manually seeked position, while Stop still rewinds to zero. Preserve those behaviors when refactoring transport or note state.

@@ -25,6 +25,9 @@ use vst::plugin::{Plugin, PluginParameters};
 
 pub const LOOP_BEATS: f64 = 16.0;
 pub const TRACK_COUNT: usize = 4;
+pub const DEFAULT_BPM: f64 = 120.0;
+pub const MIN_BPM: f64 = 40.0;
+pub const MAX_BPM: f64 = 240.0;
 const BLOCK_SIZE: usize = 512;
 const WANTED_BUFFER_MS: usize = 30;
 
@@ -302,7 +305,11 @@ struct DawHost {
 impl Host for DawHost {
     fn get_time_info(&self, _mask: i32) -> Option<TimeInfo> {
         let time = self.time.lock().ok()?;
-        let tempo = if time.tempo > 0.0 { time.tempo } else { 120.0 };
+        let tempo = if time.tempo > 0.0 {
+            time.tempo
+        } else {
+            DEFAULT_BPM
+        };
         let mut flags = TimeInfoFlags::TEMPO_VALID
             | TimeInfoFlags::PPQ_POS_VALID
             | TimeInfoFlags::BARS_VALID
@@ -812,7 +819,7 @@ fn engine_loop(
     let mut tracks: Vec<TrackEngine> = (0..TRACK_COUNT)
         .map(|_| TrackEngine::new(sample_rate))
         .collect();
-    let mut bpm = 120.0f64;
+    let mut bpm = DEFAULT_BPM;
     let mut playing = false;
     let mut position = 0.0f64;
     let mut sample_pos = 0.0f64;
@@ -849,7 +856,7 @@ fn engine_loop(
                     shared.position.store(0.0f64.to_bits(), Ordering::Relaxed);
                 }
                 Command::SetBpm(next) => {
-                    bpm = next.clamp(40.0, 240.0);
+                    bpm = next.clamp(MIN_BPM, MAX_BPM);
                 }
                 Command::Seek(next) => {
                     position = normalize_loop_position(next);
@@ -909,16 +916,16 @@ fn engine_loop(
                     }
                 }
                 Command::SetParam(track_index, index, value) => {
-                    if let Some(track) = tracks.get_mut(track_index) {
-                        if let Instrument::Vst(vst) = &mut track.instrument {
-                            let text = vst.set_param(index, value);
-                            let _ = events.send(EngineEvent::ParamChanged {
-                                track: track_index,
-                                index,
-                                value: value.clamp(0.0, 1.0),
-                                text,
-                            });
-                        }
+                    if let Some(track) = tracks.get_mut(track_index)
+                        && let Instrument::Vst(vst) = &mut track.instrument
+                    {
+                        let text = vst.set_param(index, value);
+                        let _ = events.send(EngineEvent::ParamChanged {
+                            track: track_index,
+                            index,
+                            value: value.clamp(0.0, 1.0),
+                            text,
+                        });
                     }
                 }
                 Command::Shutdown => {
@@ -935,10 +942,10 @@ fn engine_loop(
         }
 
         if !playing {
-            if let Ok(mut queue) = queue.lock() {
-                if !queue.is_empty() {
-                    queue.clear();
-                }
+            if let Ok(mut queue) = queue.lock()
+                && !queue.is_empty()
+            {
+                queue.clear();
             }
             thread::sleep(Duration::from_millis(8));
             continue;

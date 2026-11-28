@@ -8,21 +8,26 @@ mod engine;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, ClickEvent, Context, FocusHandle, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SharedString, Timer,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*,
-    px, quad, rgb, size,
+    App, Application, Bounds, ClickEvent, Context, CursorStyle, FocusHandle, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SharedString,
+    Timer, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point,
+    prelude::*, px, quad, rgb, size,
 };
 
-use engine::{EngineEvent, EngineHandle, LOOP_BEATS, Note, ParamInfo, TRACK_COUNT};
+use engine::{
+    DEFAULT_BPM, EngineEvent, EngineHandle, LOOP_BEATS, MAX_BPM, MIN_BPM, Note, ParamInfo,
+    TRACK_COUNT,
+};
 
 const ROWS: usize = 24;
 const KEYBOARD_WIDTH: f32 = 66.0;
 const SNAP: f64 = 0.25;
 const DEFAULT_NOTE_LENGTH: f64 = 1.0;
+const TAP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_TAP_INTERVALS: usize = 4;
 
 const BG: u32 = 0x0D1015;
 const PANEL: u32 = 0x151922;
@@ -30,7 +35,6 @@ const PANEL_RAISED: u32 = 0x1B202A;
 const BORDER: u32 = 0x28303E;
 const TEXT: u32 = 0xE7EBF2;
 const TEXT_MUTED: u32 = 0x8B95A8;
-const ACCENT: u32 = 0x4F8DF7;
 const GREEN: u32 = 0x45C486;
 const RED: u32 = 0xE06C5F;
 
@@ -43,7 +47,7 @@ enum ButtonKind {
     Danger,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragMode {
     Move,
     Resize,
@@ -75,18 +79,54 @@ struct GridPaintData {
     color: u32,
 }
 
+#[derive(Default)]
+struct TapTempo {
+    // Five taps provide the four most recent timing intervals.
+    taps: Vec<Instant>,
+}
+
+impl TapTempo {
+    fn tap(&mut self, now: Instant) -> Option<f64> {
+        if self
+            .taps
+            .last()
+            .is_some_and(|last| now.duration_since(*last) > TAP_TIMEOUT)
+        {
+            self.taps.clear();
+        }
+
+        self.taps.push(now);
+        if self.taps.len() > MAX_TAP_INTERVALS + 1 {
+            self.taps.remove(0);
+        }
+        if self.taps.len() < 2 {
+            return None;
+        }
+
+        let interval_count = self.taps.len() - 1;
+        let average_seconds =
+            now.duration_since(self.taps[0]).as_secs_f64() / interval_count as f64;
+        if average_seconds <= 0.0 {
+            return None;
+        }
+        Some((60.0 / average_seconds).clamp(MIN_BPM, MAX_BPM))
+    }
+}
+
 struct DawApp {
     engine: EngineHandle,
     tracks: Vec<Track>,
     selected: usize,
     selected_note: Option<usize>,
     bpm: f64,
+    tap_tempo: TapTempo,
     playing: bool,
     position: f64,
     octave_shift: i32,
     drag: Option<Drag>,
     playhead_drag: bool,
     grid_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    grid_mouse_position: Option<Point<Pixels>>,
     status: Option<String>,
     status_is_error: bool,
     focus_handle: FocusHandle,
@@ -101,7 +141,7 @@ impl DawApp {
         for (index, track) in tracks.iter().enumerate() {
             engine.set_notes(index, track.notes.clone());
         }
-        engine.set_bpm(120.0);
+        engine.set_bpm(DEFAULT_BPM);
 
         let (status, status_is_error) = match &engine.audio_error {
             Some(error) => (Some(format!("Audio unavailable: {error}")), true),
@@ -124,13 +164,15 @@ impl DawApp {
             },
             selected: 0,
             selected_note: None,
-            bpm: 120.0,
+            bpm: DEFAULT_BPM,
+            tap_tempo: TapTempo::default(),
             playing: false,
             position: 0.0,
             octave_shift: 0,
             drag: None,
             playhead_drag: false,
             grid_bounds: Rc::new(RefCell::new(None)),
+            grid_mouse_position: None,
             status,
             status_is_error,
             focus_handle: focus_handle.clone(),
@@ -143,12 +185,12 @@ impl DawApp {
         // Optional convenience for testing / command-line users:
         // `easy_daw C:\path\to\instrument.dll` loads a VST2 instrument on
         // track 1 at startup.
-        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
-            if path.is_file() {
-                app.status = Some(format!("Loading {} …", path.display()));
-                app.status_is_error = false;
-                app.engine.load_plugin(0, path);
-            }
+        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from)
+            && path.is_file()
+        {
+            app.status = Some(format!("Loading {} …", path.display()));
+            app.status_is_error = false;
+            app.engine.load_plugin(0, path);
         }
 
         app
@@ -215,13 +257,12 @@ impl DawApp {
                     value,
                     text,
                 } => {
-                    if let Some(track) = self.tracks.get_mut(track) {
-                        if let Some(param) =
+                    if let Some(track) = self.tracks.get_mut(track)
+                        && let Some(param) =
                             track.params.iter_mut().find(|param| param.index == index)
-                        {
-                            param.value = value;
-                            param.text = text;
-                        }
+                    {
+                        param.value = value;
+                        param.text = text;
                     }
                 }
             }
@@ -260,9 +301,24 @@ impl DawApp {
         cx.notify();
     }
 
-    fn adjust_bpm(&mut self, delta: f64, cx: &mut Context<Self>) {
-        self.bpm = (self.bpm + delta).clamp(40.0, 240.0);
+    fn set_bpm(&mut self, bpm: f64) {
+        self.bpm = bpm.clamp(MIN_BPM, MAX_BPM);
         self.engine.set_bpm(self.bpm);
+    }
+
+    fn adjust_bpm(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.set_bpm(self.bpm + delta);
+        cx.notify();
+    }
+
+    fn tap_bpm(&mut self, cx: &mut Context<Self>) {
+        if let Some(bpm) = self.tap_tempo.tap(Instant::now()) {
+            self.set_bpm((bpm * 10.0).round() / 10.0);
+            self.status = Some(format!("Tap tempo · {:.1} BPM", self.bpm));
+        } else {
+            self.status = Some("Tap again to set BPM".to_string());
+        }
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -341,7 +397,45 @@ impl DawApp {
             .map(|(index, _)| index)
     }
 
+    fn grid_cursor(&self) -> CursorStyle {
+        if self.playhead_drag {
+            return CursorStyle::ResizeLeftRight;
+        }
+        if let Some(drag) = self.drag {
+            return match drag.mode {
+                DragMode::Move => CursorStyle::ClosedHand,
+                DragMode::Resize => CursorStyle::ResizeLeftRight,
+            };
+        }
+
+        let Some(position) = self.grid_mouse_position else {
+            return CursorStyle::Crosshair;
+        };
+        if self.playhead_hit(position) {
+            return CursorStyle::ResizeLeftRight;
+        }
+
+        let Some((beat, pitch)) = self.grid_point(position) else {
+            return CursorStyle::Crosshair;
+        };
+        let Some(index) = self.note_at(beat, pitch) else {
+            return CursorStyle::Crosshair;
+        };
+        let Some(bounds) = *self.grid_bounds.borrow() else {
+            return CursorStyle::Crosshair;
+        };
+
+        let note = self.tracks[self.selected].notes[index];
+        let local_x = f32::from(position.x - bounds.origin.x);
+        match note_drag_mode(note, local_x, f32::from(bounds.size.width)) {
+            DragMode::Move => CursorStyle::OpenHand,
+            DragMode::Resize => CursorStyle::ResizeLeftRight,
+        }
+    }
+
     fn grid_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.grid_mouse_position = Some(event.position);
+
         if event.button == MouseButton::Left && self.playhead_hit(event.position) {
             self.playhead_drag = true;
             self.drag = None;
@@ -378,20 +472,10 @@ impl DawApp {
             };
             let width = f32::from(bounds.size.width);
             let local_x = f32::from(event.position.x - bounds.origin.x);
-            let start_x = (note.start / LOOP_BEATS * width as f64) as f32;
-            let end_x = ((note.start + note.length) / LOOP_BEATS * width as f64) as f32;
-            // Leave most of even a short note draggable; only the last few
-            // pixels are the resize handle.
-            let resize_zone = 8.0f32.min((end_x - start_x) * 0.35).max(2.0);
-            let resize = local_x > end_x - resize_zone;
             self.drag = Some(Drag {
                 track: self.selected,
                 index,
-                mode: if resize {
-                    DragMode::Resize
-                } else {
-                    DragMode::Move
-                },
+                mode: note_drag_mode(note, local_x, width),
                 grab_offset: beat - note.start,
             });
             cx.notify();
@@ -415,6 +499,9 @@ impl DawApp {
     }
 
     fn grid_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let previous_cursor = self.grid_cursor();
+        self.grid_mouse_position = Some(event.position);
+
         if self.playhead_drag {
             self.seek_playhead(event.position);
             cx.notify();
@@ -422,6 +509,9 @@ impl DawApp {
         }
 
         let Some(drag) = self.drag else {
+            if self.grid_cursor() != previous_cursor {
+                cx.notify();
+            }
             return;
         };
         let Some((beat, pitch)) = self.grid_point(event.position) else {
@@ -450,7 +540,9 @@ impl DawApp {
         cx.notify();
     }
 
-    fn grid_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn grid_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.grid_mouse_position = Some(event.position);
+
         if self.playhead_drag {
             self.playhead_drag = false;
             cx.notify();
@@ -480,13 +572,13 @@ impl DawApp {
     }
 
     fn adjust_param(&mut self, track_index: usize, index: i32, delta: f32, cx: &mut Context<Self>) {
-        if let Some(track) = self.tracks.get_mut(track_index) {
-            if let Some(param) = track.params.iter_mut().find(|param| param.index == index) {
-                param.value = (param.value + delta).clamp(0.0, 1.0);
-                let value = param.value;
-                self.engine.set_param(track_index, index, value);
-                cx.notify();
-            }
+        if let Some(track) = self.tracks.get_mut(track_index)
+            && let Some(param) = track.params.iter_mut().find(|param| param.index == index)
+        {
+            param.value = (param.value + delta).clamp(0.0, 1.0);
+            let value = param.value;
+            self.engine.set_param(track_index, index, value);
+            cx.notify();
         }
     }
 
@@ -531,42 +623,6 @@ impl DawApp {
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .size(px(34.0))
-                            .rounded_md()
-                            .bg(rgb(ACCENT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(gpui::white())
-                            .child("e"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child("easy_daw"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("GPUI · VST2 instrument host"),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .flex()
@@ -622,6 +678,9 @@ impl DawApp {
                             )
                             .child(small_button("bpm-up", "+", cx, |this, cx| {
                                 this.adjust_bpm(2.0, cx)
+                            }))
+                            .child(small_button("tap-tempo", "TAP", cx, |this, cx| {
+                                this.tap_bpm(cx)
                             })),
                     )
                     .child(
@@ -1034,7 +1093,7 @@ impl DawApp {
             .min_w_0()
             .h_full()
             .relative()
-            .cursor_crosshair()
+            .cursor(self.grid_cursor())
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1771,6 +1830,19 @@ fn default_tracks() -> Vec<Track> {
     tracks
 }
 
+fn note_drag_mode(note: Note, local_x: f32, grid_width: f32) -> DragMode {
+    let start_x = (note.start / LOOP_BEATS * grid_width as f64) as f32;
+    let end_x = ((note.start + note.length) / LOOP_BEATS * grid_width as f64) as f32;
+    // Leave most of even a short note draggable; only the last few
+    // pixels are the resize handle.
+    let resize_zone = 8.0f32.min((end_x - start_x) * 0.35).max(2.0);
+    if local_x > end_x - resize_zone {
+        DragMode::Resize
+    } else {
+        DragMode::Move
+    }
+}
+
 fn snap(beat: f64) -> f64 {
     (beat / SNAP).round() * SNAP
 }
@@ -1823,4 +1895,64 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_tempo_needs_two_taps_and_averages_intervals() {
+        let start = Instant::now();
+        let mut tempo = TapTempo::default();
+
+        assert_eq!(tempo.tap(start), None);
+        assert_eq!(tempo.tap(start + Duration::from_millis(500)), Some(120.0));
+        assert_eq!(tempo.tap(start + Duration::from_millis(750)), Some(160.0));
+    }
+
+    #[test]
+    fn tap_tempo_resets_after_two_seconds() {
+        let start = Instant::now();
+        let mut tempo = TapTempo::default();
+
+        tempo.tap(start);
+        assert_eq!(tempo.tap(start + Duration::from_millis(500)), Some(120.0));
+        assert_eq!(tempo.tap(start + Duration::from_millis(2_501)), None);
+        assert_eq!(tempo.tap(start + Duration::from_millis(3_001)), Some(120.0));
+    }
+
+    #[test]
+    fn tap_tempo_uses_only_the_last_four_intervals() {
+        let start = Instant::now();
+        let mut tempo = TapTempo::default();
+
+        tempo.tap(start);
+        tempo.tap(start + Duration::from_millis(1_000));
+        tempo.tap(start + Duration::from_millis(1_500));
+        tempo.tap(start + Duration::from_millis(2_000));
+        tempo.tap(start + Duration::from_millis(2_500));
+        assert_eq!(tempo.tap(start + Duration::from_millis(3_000)), Some(120.0));
+    }
+
+    #[test]
+    fn tap_tempo_clamps_to_supported_bpm_range() {
+        let start = Instant::now();
+        let mut fast = TapTempo::default();
+        fast.tap(start);
+        assert_eq!(fast.tap(start + Duration::from_millis(100)), Some(240.0));
+
+        let mut slow = TapTempo::default();
+        slow.tap(start);
+        assert_eq!(slow.tap(start + Duration::from_millis(2_000)), Some(40.0));
+    }
+
+    #[test]
+    fn note_hit_testing_distinguishes_move_and_resize() {
+        let note = Note::new(2.0, 1.0, 60);
+        let grid_width = 1_600.0;
+
+        assert_eq!(note_drag_mode(note, 250.0, grid_width), DragMode::Move);
+        assert_eq!(note_drag_mode(note, 295.0, grid_width), DragMode::Resize);
+    }
 }
