@@ -1,0 +1,112 @@
+# easy_daw
+
+一个用 [GPUI](https://gpui.rs) 写的最小 DAW 原型：4 条音轨、钢琴卷帘（音符摆放）、4 小节循环播放，以及 **VST2 乐器插件** 支持。
+
+![layout](https://img.shields.io/badge/UI-GPUI%200.2-4F8DF7) ![audio](https://img.shields.io/badge/audio-cpal-45C486) ![vst](https://img.shields.io/badge/plugin-VST2%20%28x64%29-FF9A4D)
+
+![easy_daw screenshot](docs/screenshot.png)
+
+## 功能
+
+- **GPUI 原生界面**：深色 DAW 布局，顶栏走带、左侧音轨、中央钢琴卷帘、右侧乐器/参数面板。
+- **钢琴卷帘**
+  - 左键空白处添加音符（1/16 吸附）
+  - 拖动音符改变音高和位置
+  - 拖动音符右边缘调整长度
+  - 右键删除音符
+  - 选中音符白色描边
+  - 八度切换（`OCT −` / `OCT +`）
+- **走带**
+  - Play / Stop（空格键也能切换）
+  - 拖动黄色播放头定位；停止时定位后，下次播放从该位置开始
+  - BPM ±2（40–240）
+  - 4 小节（16 拍）循环，播放头实时跟着走
+- **4 条音轨**，每条音轨可独立静音、独立加载插件。
+- **内置合成器**：32 复音、ADSR、立体声展开，开箱即用。
+- **VST2 乐器宿主**
+  - 每个音轨可加载一个 64 位 VST2 `.dll` 乐器
+  - 在右侧以步进控件调整插件参数
+  - 音符事件以 sample offset 形式发送给插件，带 BPM / 播放位置的宿主时间信息
+  - 插件加载、渲染、参数读写全部在独立音频引擎线程中完成
+- **演示工程**：内置 Lead / Bass 两个声部的示例音符，打开即可 Play。
+
+## 运行
+
+需要 Rust stable（本项目在 Rust 1.99 / Windows x64 上开发）和 Windows 桌面环境。
+
+```powershell
+cargo run --release
+```
+
+也可以把 VST2 插件路径作为第一个参数，启动时自动加载到第一条音轨：
+
+```powershell
+cargo run --release -- "C:\VST\YourInstrument_x64.dll"
+```
+
+> 第一次编译 GPUI 需要几分钟。
+
+默认使用系统首选输出设备。如果音频设备不可用，界面仍可正常编辑，顶部会显示 `audio offline`，底部状态栏给出原因。
+
+> 首次运行如果 Windows 防火墙询问网络访问，可以直接取消：这个最小 DAW 本身不使用网络。
+
+### 加载 VST2 插件
+
+1. 左侧选一条音轨。
+2. 右侧点击 **Load VST2…**，选择 64 位 VST2 乐器 `.dll`（例如 `C:\VST\YourInstrument_x64.dll`）。
+3. 插件加载成功后音轨名称下方会显示插件名，右侧出现参数步进控制。
+4. 点 **Use Synth** 可以随时切回内置合成器。
+
+## 代码结构
+
+```
+src/
+  main.rs    GPUI 视图、钢琴卷帘绘制/交互、传输控制、VST 文件选择
+  engine.rs  音频线程、cpal 输出、音符调度、内置合成器、VST2 宿主
+```
+
+### 测试
+
+```powershell
+# 内置合成器和音符调度的单元测试
+cargo test
+
+# 可选：用真实 VST2 DLL 做离线渲染测试（需要给出一个能发声的插件）
+$env:EASY_DAW_TEST_VST='C:\path\to\instrument.dll'
+cargo test vst_render_produces_audio -- --ignored --nocapture
+```
+
+### 设计要点
+
+- 音频线程拥有所有 VST 实例，cpal 回调只从共享队列取样本。
+- UI 和音频线程通过 crossbeam channel 通信，播放位置通过原子变量读取。
+- 每个音频块的音符 on/off 事件按采样偏移排序后发送，VST 插件通过 `processReplacing` 渲染。
+- VST 插件通过 `vst` crate（VST 2.4）加载；宿主实现提供 tempo / PPQ / loop 等 `TimeInfo`。
+- 修改音符时会替换该音轨的整个音符序列，并向插件发送 all-notes-off，避免挂音。
+
+## 已知限制（这是“最小 DAW”，不是完整工作站）
+
+- 只支持 **VST2**；不支持 VST3、AU、CLAP。
+- 只支持 **64 位**插件（宿主是 x64 进程）。
+- 没有嵌入原生插件编辑器窗口，参数通过右侧步进控件调节。
+- 插件是否发声取决于插件自身。某些随商业 DAW 捆绑、依赖专用宿主扩展/工厂预设/授权的插件可能可以加载并显示参数，但保持静音；请优先使用可独立运行的第三方 VST2 乐器。
+- 没有音频轨录音、音频剪辑、MIDI 输入/导出、工程保存、混音台、自动化和插件扫描。
+- 每次修改音符会重发整条音轨的 note list；对小型工程足够，大规模工程需要增量更新。
+- 循环固定为 4 小节、4/4 拍。
+
+## 后续可以加什么
+
+- 插件目录扫描 + 最近使用列表
+- 拖动参数条 / 插件原生编辑器（HWND 嵌入）
+- MIDI 键盘输入与 MIDI 文件导入
+- 音轨音量/声像、发送与主总线
+- 工程序列化、WAV 导出
+- 可拖动的循环区间和缩放
+
+## 说明
+
+`vst` crate 已停止维护，但它的 VST2 宿主接口足够支撑一个可运行的教学型最小 DAW。如果要做长期项目，建议迁移到 VST3（`vst3` / `vst3-sys`）或 CLAP。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 授权，Copyright © 2026 Trallkong。

@@ -1,0 +1,34 @@
+# easy_daw agent guide
+
+## Commands
+
+This is a Windows desktop, single-binary Rust 2024 project. Plugin hosting supports 64-bit VST2 instrument DLLs, not VST3.
+
+```powershell
+cargo run --release
+cargo run --release -- "C:\VST\Instrument_x64.dll"  # auto-load on track 1
+cargo fmt --check
+cargo test
+cargo test synth_renders_note_energy               # one focused unit test
+```
+
+The first GPUI build is slow. Windows release builds use the GUI subsystem; prefer a debug run or tests when console diagnostics are needed.
+
+The normal suite skips the real-plugin test. To run it, provide a standalone 64-bit VST2 instrument known to produce sound without extra host setup:
+
+```powershell
+$env:EASY_DAW_TEST_VST = 'C:\path\to\instrument.dll'
+cargo test vst_render_produces_audio -- --ignored --nocapture
+```
+
+The test returns without exercising a plugin if the variable is unset, and asserts non-silent output when it is set. A plugin needing a license, factory preset, or proprietary host extensions may load successfully but still fail this test.
+
+## Code boundaries and invariants
+
+- `src/main.rs` contains the GPUI entrypoint, all UI/piano-roll interaction, and demo tracks. `src/engine.rs` contains the audio engine, synth, VST host, and all tests; there is no library target.
+- Preserve thread ownership: the `easy-daw-engine` thread exclusively owns and calls VST instances. The cpal device callback only drains the shared stereo sample queue; the UI sends crossbeam commands and reads transport atomics. Do not move plugin loading, processing, or parameter calls into the UI or cpal callback.
+- The engine thread initializes a Windows COM apartment for VSTs and uninitializes it on shutdown. Any new thread that touches plugins needs the same COM lifecycle.
+- Note edits resend the entire track through `EngineHandle::set_notes`; replacing notes, stopping, seeking, muting, changing instruments, and loop wrap use all-notes-off paths to prevent stuck voices. Play preserves a manually seeked position, while Stop still rewinds to zero. Preserve those behaviors when refactoring transport or note state.
+- MIDI events use sample offsets, with note-offs sorted before note-ons at the same sample. Keep this ordering when changing block scheduling.
+- No audio device is a supported degraded mode: the engine falls back to 48 kHz and the UI remains editable with `audio offline`. Do not make device availability a startup requirement.
+- Loop and track configuration is not fully data-driven. `LOOP_BEATS`/`TRACK_COUNT` live in `engine.rs`, while the UI and demo data also hard-code four bars/four tracks and 1/16 snapping; changing only the constants will leave the UI inconsistent.
