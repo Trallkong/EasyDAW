@@ -6,7 +6,7 @@
 mod engine;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -228,10 +228,10 @@ impl DawApp {
         app.spawn_ticker(cx);
 
         // Optional convenience for testing / command-line users:
-        // `easy_daw C:\path\to\instrument.dll` loads a VST2 instrument on
+        // `easy_daw C:\...\Instrument.vst3` loads a VST3 instrument on
         // track 1 at startup.
         if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from)
-            && path.is_file()
+            && path.exists()
         {
             app.status = Some(format!("Loading {} …", path.display()));
             app.status_is_error = false;
@@ -275,7 +275,7 @@ impl DawApp {
                         track.vendor = vendor;
                         track.params = params;
                     }
-                    self.status = Some(format!("Loaded VST2 instrument: {name}"));
+                    self.status = Some(format!("Loaded VST3 instrument: {name}"));
                     self.status_is_error = false;
                 }
                 EngineEvent::PluginLoadFailed { track, error } => {
@@ -298,13 +298,12 @@ impl DawApp {
                 }
                 EngineEvent::ParamChanged {
                     track,
-                    index,
+                    id,
                     value,
                     text,
                 } => {
                     if let Some(track) = self.tracks.get_mut(track)
-                        && let Some(param) =
-                            track.params.iter_mut().find(|param| param.index == index)
+                        && let Some(param) = track.params.iter_mut().find(|param| param.id == id)
                     {
                         param.value = value;
                         param.text = text;
@@ -693,34 +692,81 @@ impl DawApp {
         cx.notify();
     }
 
-    fn adjust_param(&mut self, track_index: usize, index: i32, delta: f32, cx: &mut Context<Self>) {
+    fn adjust_param(&mut self, track_index: usize, id: u32, delta: f32, cx: &mut Context<Self>) {
         if let Some(track) = self.tracks.get_mut(track_index)
-            && let Some(param) = track.params.iter_mut().find(|param| param.index == index)
+            && let Some(param) = track.params.iter_mut().find(|param| param.id == id)
         {
             param.value = (param.value + delta).clamp(0.0, 1.0);
             let value = param.value;
-            self.engine.set_param(track_index, index, value);
+            self.engine.set_param(track_index, id, value);
             cx.notify();
         }
     }
 
-    fn load_vst(&mut self, cx: &mut Context<Self>) {
+    fn load_vst3(&mut self, cx: &mut Context<Self>) {
         let track = self.selected;
         let track_name = self.tracks[track].name;
-        let picked = rfd::FileDialog::new()
-            .set_title(format!("Load a VST2 instrument for {track_name}"))
-            .add_filter("VST2 instrument (*.dll)", &["dll"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.engine.load_plugin(track, path.clone());
-            let file = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            self.status = Some(format!("Loading {file} …"));
-            self.status_is_error = false;
-            cx.notify();
-        }
+        self.status = Some(format!("Choose a VST3 bundle for {track_name} …"));
+        self.status_is_error = false;
+
+        let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Load VST3".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selected = match selection.await {
+                Ok(Ok(Some(mut paths))) => paths.drain(..).next(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    this.update(cx, |this, cx| {
+                        this.status = Some(format!("Could not open VST3 picker: {error}"));
+                        this.status_is_error = true;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.status = Some(format!("VST3 picker closed unexpectedly: {error}"));
+                        this.status_is_error = true;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            this.update(cx, |this, cx| {
+                let Some(path) = selected else {
+                    this.status = Some("VST3 selection cancelled".to_string());
+                    this.status_is_error = false;
+                    cx.notify();
+                    return;
+                };
+                if !is_vst3_path(&path) {
+                    this.status = Some("Select a .vst3 bundle folder".to_string());
+                    this.status_is_error = true;
+                    cx.notify();
+                    return;
+                }
+
+                this.engine.load_plugin(track, path.clone());
+                let file = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                this.status = Some(format!("Loading {file} …"));
+                this.status_is_error = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        cx.notify();
     }
 
     fn use_synth(&mut self, cx: &mut Context<Self>) {
@@ -1004,7 +1050,7 @@ impl DawApp {
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
-                        .child("Select a track, then load a VST2 .dll from the instrument panel."),
+                        .child("Select a track, then load a VST3 instrument from the inspector."),
                 ),
         )
     }
@@ -1278,7 +1324,7 @@ impl DawApp {
         let plugin = track.plugin.clone();
         let vendor = track.vendor.clone();
         let params = track.params.clone();
-        let is_vst = plugin.is_some();
+        let is_vst3 = plugin.is_some();
         let instrument_name = plugin
             .clone()
             .unwrap_or_else(|| "Built-in Synth".to_string());
@@ -1351,8 +1397,8 @@ impl DawApp {
                                         ),
                                 )
                                 .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
-                                    if is_vst {
-                                        format!("VST2 instrument · {}", vendor_or_fallback(&vendor))
+                                    if is_vst3 {
+                                        format!("VST3 instrument · {}", vendor_or_fallback(&vendor))
                                     } else {
                                         "Internal polyphonic synth · 32 voices · ADSR".to_string()
                                     },
@@ -1369,11 +1415,11 @@ impl DawApp {
                                 .flex()
                                 .gap_2()
                                 .child(div().flex_1().child(action_button(
-                                    "load-vst",
-                                    "Load VST2…",
+                                    "load-vst3",
+                                    "Load VST3…",
                                     ButtonKind::Primary,
                                     cx,
-                                    |this, cx| this.load_vst(cx),
+                                    |this, cx| this.load_vst3(cx),
                                 )))
                                 .child(div().flex_1().child(action_button(
                                     "use-synth",
@@ -1386,7 +1432,7 @@ impl DawApp {
                 )
                 .child(div().flex_none().h(px(1.0)).bg(rgb(BORDER)));
 
-        if is_vst {
+        if is_vst3 {
             panel = panel.child(
                 div()
                     .flex_none()
@@ -1440,9 +1486,9 @@ impl DawApp {
                     } else {
                         param.text.clone()
                     };
-                    let index = param.index;
+                    let id = param.id;
                     let name = param.name.clone();
-                    let base_id = format!("param-{selected}-{index}");
+                    let base_id = format!("param-{selected}-{id}");
 
                     list = list.child(
                         div()
@@ -1463,7 +1509,7 @@ impl DawApp {
                                 format!("{base_id}-dec"),
                                 "−",
                                 cx,
-                                move |this, cx| this.adjust_param(selected, index, -0.02, cx),
+                                move |this, cx| this.adjust_param(selected, id, -0.02, cx),
                             ))
                             .child(
                                 div()
@@ -1479,7 +1525,7 @@ impl DawApp {
                                 format!("{base_id}-inc"),
                                 "+",
                                 cx,
-                                move |this, cx| this.adjust_param(selected, index, 0.02, cx),
+                                move |this, cx| this.adjust_param(selected, id, 0.02, cx),
                             )),
                     );
                 }
@@ -1543,7 +1589,7 @@ impl DawApp {
                         div()
                             .text_xs()
                             .text_color(rgb(TEXT_MUTED))
-                            .child("VST2 instruments: click Load VST2… and pick a 64-bit .dll. VST3 plugins are not supported by this minimal host."),
+                            .child("VST3 instruments: click Load VST3… and select a 64-bit .vst3 bundle folder. VST2 plugins are not supported by this minimal host."),
                     )
                     .child(
                         div()
@@ -2014,6 +2060,11 @@ fn vendor_or_fallback(vendor: &str) -> &str {
     }
 }
 
+fn is_vst3_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("vst3"))
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
         cx.bind_keys([
@@ -2102,6 +2153,14 @@ mod tests {
 
         assert_eq!(note_drag_mode(note, 250.0, grid_width), DragMode::Move);
         assert_eq!(note_drag_mode(note, 295.0, grid_width), DragMode::Resize);
+    }
+
+    #[test]
+    fn vst3_bundle_extension_is_detected() {
+        assert!(is_vst3_path(Path::new("Synth.vst3")));
+        assert!(is_vst3_path(Path::new("Synth.VST3")));
+        assert!(!is_vst3_path(Path::new("Synth.vst2")));
+        assert!(!is_vst3_path(Path::new("Synth")));
     }
 
     #[test]

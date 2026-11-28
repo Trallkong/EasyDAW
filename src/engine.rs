@@ -2,9 +2,8 @@
 //!
 //! The engine thread owns all plugin instances and renders blocks into a
 //! shared ring-like buffer. The cpal callback only copies samples out of that
-//! buffer, so VST plugins never run on the audio device callback thread and the
-//! UI thread never touches plugin state.
-#![allow(deprecated)]
+//! buffer, so VST3 plugins never run on the audio device callback thread and
+//! the UI thread never touches plugin state.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -16,12 +15,10 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-
-use vst::api::{SmpteFrameRate, TimeInfo, TimeInfoFlags};
-use vst::buffer::SendEventBuffer;
-use vst::event::{Event, MidiEvent};
-use vst::host::{Host, HostBuffer, PluginLoader};
-use vst::plugin::{Plugin, PluginParameters};
+use vst3_host::audio::AudioBuffers;
+use vst3_host::midi::{MidiChannel, MidiEvent};
+use vst3_host::plugin::TransportPosition;
+use vst3_host::{Plugin as Vst3Plugin, Vst3Host};
 
 pub const LOOP_BEATS: f64 = 16.0;
 pub const TRACK_COUNT: usize = 4;
@@ -30,6 +27,7 @@ pub const MIN_BPM: f64 = 40.0;
 pub const MAX_BPM: f64 = 240.0;
 const BLOCK_SIZE: usize = 512;
 const WANTED_BUFFER_MS: usize = 30;
+const MAX_VST_PARAMETERS: usize = 128;
 
 /// A note in beat space. `start` and `length` are quarter-note beats.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,7 +51,7 @@ impl Note {
 
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
-    pub index: i32,
+    pub id: u32,
     pub name: String,
     pub value: f32,
     pub text: String,
@@ -76,7 +74,7 @@ pub enum EngineEvent {
     },
     ParamChanged {
         track: usize,
-        index: i32,
+        id: u32,
         value: f32,
         text: String,
     },
@@ -91,7 +89,7 @@ enum Command {
     SetMuted(usize, bool),
     LoadPlugin(usize, PathBuf),
     UseSynth(usize),
-    SetParam(usize, i32, f32),
+    SetParam(usize, u32, f32),
     Shutdown,
 }
 
@@ -126,20 +124,12 @@ impl EngineHandle {
             Err(error) => (48_000, Some(error), None),
         };
 
-        let host_time = Arc::new(Mutex::new(TransportTime::default()));
         let thread_queue = queue.clone();
         let thread_shared = shared.clone();
         thread::Builder::new()
             .name("easy-daw-engine".into())
             .spawn(move || {
-                engine_loop(
-                    cmd_rx,
-                    event_tx,
-                    thread_queue,
-                    thread_shared,
-                    host_time,
-                    sample_rate,
-                );
+                engine_loop(cmd_rx, event_tx, thread_queue, thread_shared, sample_rate);
             })
             .ok();
 
@@ -187,8 +177,8 @@ impl EngineHandle {
         let _ = self.tx.send(Command::UseSynth(track));
     }
 
-    pub fn set_param(&self, track: usize, index: i32, value: f32) {
-        let _ = self.tx.send(Command::SetParam(track, index, value));
+    pub fn set_param(&self, track: usize, id: u32, value: f32) {
+        let _ = self.tx.send(Command::SetParam(track, id, value));
     }
 
     pub fn position(&self) -> f64 {
@@ -289,191 +279,117 @@ where
         .map_err(|err| err.to_string())
 }
 
-#[derive(Default)]
-struct TransportTime {
-    ppq: f64,
-    tempo: f64,
-    sample_rate: f64,
-    sample_pos: f64,
-    playing: bool,
-}
-
-struct DawHost {
-    time: Arc<Mutex<TransportTime>>,
-}
-
-impl Host for DawHost {
-    fn get_time_info(&self, _mask: i32) -> Option<TimeInfo> {
-        let time = self.time.lock().ok()?;
-        let tempo = if time.tempo > 0.0 {
-            time.tempo
-        } else {
-            DEFAULT_BPM
-        };
-        let mut flags = TimeInfoFlags::TEMPO_VALID
-            | TimeInfoFlags::PPQ_POS_VALID
-            | TimeInfoFlags::BARS_VALID
-            | TimeInfoFlags::CYCLE_POS_VALID
-            | TimeInfoFlags::TIME_SIG_VALID
-            | TimeInfoFlags::TRANSPORT_CYCLE_ACTIVE;
-        if time.playing {
-            flags |= TimeInfoFlags::TRANSPORT_PLAYING;
-        }
-        Some(TimeInfo {
-            sample_pos: time.sample_pos,
-            sample_rate: time.sample_rate,
-            nanoseconds: 0.0,
-            ppq_pos: time.ppq,
-            tempo,
-            bar_start_pos: (time.ppq / 4.0).floor() * 4.0,
-            cycle_start_pos: 0.0,
-            cycle_end_pos: LOOP_BEATS,
-            time_sig_numerator: 4,
-            time_sig_denominator: 4,
-            smpte_offset: 0,
-            smpte_frame_rate: SmpteFrameRate::Smpte30fps,
-            samples_to_next_clock: 0,
-            flags: flags.bits(),
-        })
-    }
-
-    fn get_block_size(&self) -> isize {
-        BLOCK_SIZE as isize
-    }
-}
-
-struct VstInstrument {
-    instance: vst::host::PluginInstance,
-    params: Arc<dyn PluginParameters>,
-    host_buffer: HostBuffer<f32>,
-    inputs: Vec<Vec<f32>>,
-    outputs: Vec<Vec<f32>>,
-    send_buffer: SendEventBuffer,
+struct Vst3Instrument {
+    plugin: Vst3Plugin,
+    buffers: AudioBuffers,
     name: String,
     vendor: String,
 }
 
-impl VstInstrument {
-    fn load(
-        path: &Path,
-        sample_rate: u32,
-        host_time: Arc<Mutex<TransportTime>>,
-    ) -> Result<Self, String> {
-        let host = Arc::new(Mutex::new(DawHost { time: host_time }));
-        let mut loader = PluginLoader::load(path, host).map_err(|err| err.to_string())?;
-        let mut instance = loader.instance().map_err(|err| err.to_string())?;
+impl Vst3Instrument {
+    fn load(path: &Path, sample_rate: u32) -> Result<Self, String> {
+        let mut host = Vst3Host::builder()
+            .sample_rate(sample_rate as f64)
+            .block_size(BLOCK_SIZE)
+            .input_channels(0)
+            .output_channels(2)
+            .tempo(DEFAULT_BPM)
+            .time_signature(4, 4)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut plugin = host.load_plugin(path).map_err(|error| error.to_string())?;
+        let info = plugin.info();
 
-        instance.init();
-        instance.set_sample_rate(sample_rate as f32);
-        instance.set_block_size(BLOCK_SIZE as i64);
-        instance.resume();
-
-        let info = instance.get_info();
-        let inputs = info.inputs.max(0) as usize;
-        let outputs = info.outputs.max(0) as usize;
-        if outputs == 0 {
-            return Err("plugin has no audio outputs (is it an instrument?)".to_string());
+        if !info.has_midi_input {
+            return Err("VST3 plugin has no MIDI input; load an instrument".to_string());
         }
-
-        let params = instance.get_parameter_object();
-        let param_count = info.parameters.max(0);
-        if param_count > 512 {
-            // Some plugins report absurd counts; the UI only shows the first
-            // handful anyway.
-            eprintln!("easy_daw: plugin reports {param_count} parameters, showing first 128");
+        if info.audio_outputs == 0 {
+            return Err("VST3 plugin has no audio outputs".to_string());
         }
 
         let name = if info.name.trim().is_empty() {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "VST2 plugin".to_string())
+                .unwrap_or_else(|| "VST3 plugin".to_string())
         } else {
-            info.name
+            info.name.clone()
         };
+        let vendor = info.vendor.clone();
+        let output_channels = plugin.output_channel_count().max(1);
+
+        plugin
+            .start_processing()
+            .map_err(|error| error.to_string())?;
 
         Ok(Self {
-            instance,
-            params,
-            host_buffer: HostBuffer::new(inputs, outputs),
-            inputs: vec![vec![0.0; BLOCK_SIZE]; inputs],
-            outputs: vec![vec![0.0; BLOCK_SIZE]; outputs],
-            send_buffer: SendEventBuffer::new(512),
+            plugin,
+            buffers: AudioBuffers::new(0, output_channels, BLOCK_SIZE, sample_rate as f64),
             name,
-            vendor: info.vendor,
+            vendor,
         })
     }
 
-    fn midi_event(offset: usize, data: [u8; 3]) -> Event<'static> {
-        Event::Midi(MidiEvent {
-            data,
-            delta_frames: offset as i32,
-            live: false,
-            note_length: None,
-            note_offset: None,
-            detune: 0,
-            note_off_velocity: 64,
-        })
-    }
+    fn render(
+        &mut self,
+        events: &[NoteEvent],
+        frames: usize,
+        start: f64,
+        bpm: f64,
+        sample_pos: f64,
+    ) {
+        let _ = self.plugin.set_tempo(bpm);
+        let _ = self.plugin.set_playing(true);
+        let _ = self.plugin.set_transport_position(TransportPosition {
+            samples: sample_pos as i64,
+            quarter_notes: start,
+        });
 
-    fn dispatch_events(&mut self, events: &[Event<'static>]) {
-        self.send_buffer.store_events(events.iter().copied());
-        let api_events = self.send_buffer.events();
-        self.instance.process_events(api_events);
-        self.send_buffer.clear();
-    }
-
-    fn render(&mut self, events: &[NoteEvent], frames: usize) {
-        let vst_events: Vec<Event<'static>> = events
-            .iter()
-            .map(|event| {
-                let data = if event.on {
-                    [0x90, event.pitch, event.velocity.max(1)]
-                } else {
-                    [0x80, event.pitch, 0]
-                };
-                Self::midi_event(event.offset, data)
-            })
-            .collect();
-
-        self.dispatch_events(&vst_events);
-
-        for output in &mut self.outputs {
-            output[..frames].fill(0.0);
+        for event in events {
+            let midi = if event.on {
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: event.pitch,
+                    velocity: event.velocity.max(1),
+                }
+            } else {
+                MidiEvent::NoteOff {
+                    channel: MidiChannel::Ch1,
+                    note: event.pitch,
+                    velocity: 0,
+                }
+            };
+            let _ = self.plugin.send_midi_event_at(midi, event.offset as i32);
         }
 
-        {
-            let inputs: Vec<&[f32]> = self.inputs.iter().map(|input| &input[..frames]).collect();
-            let mut outputs: Vec<&mut [f32]> = self
-                .outputs
-                .iter_mut()
-                .map(|output| &mut output[..frames])
-                .collect();
-            let mut buffer = self.host_buffer.bind(&inputs, &mut outputs);
-            self.instance.process(&mut buffer);
+        for output in &mut self.buffers.outputs {
+            output.resize(frames, 0.0);
+            output.fill(0.0);
         }
+        self.buffers.block_size = frames;
 
+        if let Err(error) = self.plugin.process_audio(&mut self.buffers) {
+            eprintln!("easy_daw VST3 process error: {error}");
+        }
         // The caller sums the first stereo pair and ignores any extra channels.
     }
 
     fn all_notes_off(&mut self, active_pitches: &[u8]) {
-        let mut events: Vec<Event<'static>> = Vec::with_capacity(active_pitches.len() + 2);
         for &pitch in active_pitches {
-            events.push(Self::midi_event(0, [0x80, pitch, 0]));
+            let _ = self.plugin.send_midi_event(MidiEvent::NoteOff {
+                channel: MidiChannel::Ch1,
+                note: pitch,
+                velocity: 0,
+            });
         }
-        // Also send the standard channel messages in case the plugin doesn't
-        // track individual voices.
-        events.push(Self::midi_event(0, [0xB0, 123, 0]));
-        events.push(Self::midi_event(0, [0xB0, 120, 0]));
-        self.dispatch_events(&events);
+        let _ = self.plugin.midi_panic();
     }
 
-    fn set_param(&mut self, index: i32, value: f32) -> String {
-        if index < 0 {
-            return String::new();
-        }
-        let value = value.clamp(0.0, 1.0);
-        self.params.set_parameter(index, value);
-        self.params.get_parameter_text(index)
+    fn set_param(&mut self, id: u32, value: f32) -> String {
+        let value = value.clamp(0.0, 1.0) as f64;
+        let _ = self.plugin.set_parameter(id, value);
+        self.plugin
+            .format_parameter(id, value)
+            .unwrap_or_else(|_| format!("{:.0}%", value * 100.0))
     }
 }
 
@@ -483,6 +399,16 @@ struct NoteEvent {
     on: bool,
     pitch: u8,
     velocity: u8,
+}
+
+#[derive(Clone, Copy)]
+struct BlockContext {
+    start: f64,
+    end: f64,
+    beats_per_sample: f64,
+    bpm: f64,
+    sample_pos: f64,
+    frames: usize,
 }
 
 struct Voice {
@@ -670,7 +596,7 @@ impl Synth {
 
 enum Instrument {
     Synth(Synth),
-    Vst(Box<VstInstrument>),
+    Vst3(Box<Vst3Instrument>),
 }
 
 struct TrackEngine {
@@ -712,7 +638,7 @@ impl TrackEngine {
             .collect();
         match &mut self.instrument {
             Instrument::Synth(synth) => synth.all_notes_off(),
-            Instrument::Vst(vst) => vst.all_notes_off(&active),
+            Instrument::Vst3(vst) => vst.all_notes_off(&active),
         }
         self.active_pitches = [false; 128];
     }
@@ -753,33 +679,35 @@ impl TrackEngine {
 
     fn render(
         &mut self,
-        start: f64,
-        end: f64,
-        beats_per_sample: f64,
-        frames: usize,
+        block: BlockContext,
         left: &mut [f32; BLOCK_SIZE],
         right: &mut [f32; BLOCK_SIZE],
     ) {
         if self.muted {
             return;
         }
-        let events = self.collect_events(start, end, beats_per_sample, frames);
+        let events =
+            self.collect_events(block.start, block.end, block.beats_per_sample, block.frames);
         for event in &events {
             self.active_pitches[event.pitch as usize] = event.on;
         }
         match &mut self.instrument {
-            Instrument::Synth(synth) => synth.render(&events, frames, left, right),
-            Instrument::Vst(vst) => {
-                vst.render(&events, frames);
-                let left_output = &vst.outputs[0];
-                let right_output = vst.outputs.get(1).unwrap_or(left_output);
-                for ((left_sample, right_sample), (l, r)) in left[..frames]
-                    .iter_mut()
-                    .zip(right[..frames].iter_mut())
-                    .zip(left_output.iter().zip(right_output.iter()))
-                {
-                    *left_sample += *l;
-                    *right_sample += *r;
+            Instrument::Synth(synth) => synth.render(&events, block.frames, left, right),
+            Instrument::Vst3(vst) => {
+                vst.render(
+                    &events,
+                    block.frames,
+                    block.start,
+                    block.bpm,
+                    block.sample_pos,
+                );
+                let Some(left_output) = vst.buffers.outputs.first() else {
+                    return;
+                };
+                let right_output = vst.buffers.outputs.get(1).unwrap_or(left_output);
+                for index in 0..block.frames {
+                    left[index] += left_output[index];
+                    right[index] += right_output[index];
                 }
             }
         }
@@ -803,11 +731,10 @@ fn engine_loop(
     events: Sender<EngineEvent>,
     queue: Arc<Mutex<VecDeque<f32>>>,
     shared: Arc<Shared>,
-    host_time: Arc<Mutex<TransportTime>>,
     sample_rate: u32,
 ) {
-    // VST2 plugins frequently use COM on Windows (directly or through their
-    // parameter/GUI helpers). Initialize an apartment for this worker thread.
+    // VST3 plugins use COM on Windows directly or through parameter/editor
+    // helpers. Initialize an apartment for this worker thread.
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(
@@ -887,12 +814,12 @@ fn engine_loop(
                         continue;
                     };
                     track.all_notes_off();
-                    match VstInstrument::load(&path, sample_rate, host_time.clone()) {
+                    match Vst3Instrument::load(&path, sample_rate) {
                         Ok(vst) => {
                             let name = vst.name.clone();
                             let vendor = vst.vendor.clone();
                             let params = collect_params(&vst);
-                            track.instrument = Instrument::Vst(Box::new(vst));
+                            track.instrument = Instrument::Vst3(Box::new(vst));
                             let _ = events.send(EngineEvent::PluginLoaded {
                                 track: track_index,
                                 name,
@@ -915,14 +842,14 @@ fn engine_loop(
                         let _ = events.send(EngineEvent::SynthRestored { track: track_index });
                     }
                 }
-                Command::SetParam(track_index, index, value) => {
+                Command::SetParam(track_index, id, value) => {
                     if let Some(track) = tracks.get_mut(track_index)
-                        && let Instrument::Vst(vst) = &mut track.instrument
+                        && let Instrument::Vst3(vst) = &mut track.instrument
                     {
-                        let text = vst.set_param(index, value);
+                        let text = vst.set_param(id, value);
                         let _ = events.send(EngineEvent::ParamChanged {
                             track: track_index,
-                            index,
+                            id,
                             value: value.clamp(0.0, 1.0),
                             text,
                         });
@@ -932,6 +859,8 @@ fn engine_loop(
                     for track in &mut tracks {
                         track.all_notes_off();
                     }
+                    // Tear down plugin COM objects before leaving the apartment.
+                    drop(tracks);
                     #[cfg(windows)]
                     unsafe {
                         windows_sys::Win32::System::Com::CoUninitialize();
@@ -960,14 +889,6 @@ fn engine_loop(
             continue;
         }
 
-        if let Ok(mut time) = host_time.lock() {
-            time.ppq = position;
-            time.tempo = bpm;
-            time.sample_rate = sample_rate as f64;
-            time.sample_pos = sample_pos;
-            time.playing = true;
-        }
-
         let bps = beats_per_sample(bpm);
         // Trim the last block so the loop boundary lands on an exact sample.
         let frames_to_loop = ((LOOP_BEATS - position) / bps).ceil().max(1.0) as usize;
@@ -976,8 +897,16 @@ fn engine_loop(
         let mut left = [0.0f32; BLOCK_SIZE];
         let mut right = [0.0f32; BLOCK_SIZE];
 
+        let block = BlockContext {
+            start: position,
+            end: block_end,
+            beats_per_sample: bps,
+            bpm,
+            sample_pos,
+            frames,
+        };
         for track in &mut tracks {
-            track.render(position, block_end, bps, frames, &mut left, &mut right);
+            track.render(block, &mut left, &mut right);
         }
 
         if let Ok(mut queue) = queue.lock() {
@@ -1016,24 +945,39 @@ fn engine_loop(
     }
 }
 
-fn collect_params(vst: &VstInstrument) -> Vec<ParamInfo> {
-    let info = vst.instance.get_info();
-    let count = info.parameters.clamp(0, 128);
-    let mut params = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let name = vst.params.get_parameter_name(index);
-        params.push(ParamInfo {
-            index,
-            name: if name.trim().is_empty() {
-                format!("Param {}", index + 1)
-            } else {
-                name
-            },
-            value: vst.params.get_parameter(index).clamp(0.0, 1.0),
-            text: vst.params.get_parameter_text(index),
-        });
+fn collect_params(vst: &Vst3Instrument) -> Vec<ParamInfo> {
+    let Ok(parameters) = vst.plugin.get_parameters() else {
+        return Vec::new();
+    };
+    if parameters.len() > MAX_VST_PARAMETERS {
+        eprintln!(
+            "easy_daw: VST3 plugin reports {} parameters, showing first {MAX_VST_PARAMETERS}",
+            parameters.len()
+        );
     }
-    params
+
+    parameters
+        .into_iter()
+        .take(MAX_VST_PARAMETERS)
+        .enumerate()
+        .map(|(index, param)| {
+            let value = param.value.clamp(0.0, 1.0);
+            let text = vst
+                .plugin
+                .format_parameter(param.id, value)
+                .unwrap_or_else(|_| param.format_value(value));
+            ParamInfo {
+                id: param.id,
+                name: if param.name.trim().is_empty() {
+                    format!("Param {}", index + 1)
+                } else {
+                    param.name
+                },
+                value: value as f32,
+                text,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1068,10 +1012,14 @@ mod tests {
         let mut left = [0.0f32; BLOCK_SIZE];
         let mut right = [0.0f32; BLOCK_SIZE];
         track.render(
-            0.0,
-            block_beats,
-            beats_per_sample,
-            BLOCK_SIZE,
+            BlockContext {
+                start: 0.0,
+                end: block_beats,
+                beats_per_sample,
+                bpm,
+                sample_pos: 0.0,
+                frames: BLOCK_SIZE,
+            },
             &mut left,
             &mut right,
         );
@@ -1089,9 +1037,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads a real VST2 plugin from EASY_DAW_TEST_VST"]
-    fn vst_render_produces_audio() {
-        let Ok(path) = std::env::var("EASY_DAW_TEST_VST") else {
+    #[ignore = "loads a real VST3 plugin from EASY_DAW_TEST_VST3"]
+    fn vst3_render_produces_audio() {
+        let Ok(path) = std::env::var("EASY_DAW_TEST_VST3") else {
             return;
         };
 
@@ -1103,35 +1051,38 @@ mod tests {
             );
         }
 
-        let host_time = Arc::new(Mutex::new(TransportTime {
-            tempo: 120.0,
-            sample_rate: 48_000.0,
-            playing: true,
-            ..Default::default()
-        }));
-        let vst =
-            VstInstrument::load(Path::new(&path), 48_000, host_time.clone()).expect("load VST");
+        let peak = {
+            let vst = Vst3Instrument::load(Path::new(&path), 48_000).expect("load VST3");
+            let mut track = TrackEngine::new(48_000);
+            track.instrument = Instrument::Vst3(Box::new(vst));
+            track.set_notes(vec![Note::new(0.0, 4.0, 60)]);
 
-        let mut track = TrackEngine::new(48_000);
-        track.instrument = Instrument::Vst(Box::new(vst));
-        track.set_notes(vec![Note::new(0.0, 4.0, 60)]);
-
-        let bps = 120.0 / 60.0 / 48_000.0;
-        let mut peak = 0.0f32;
-        for block in 0..64 {
-            let start = block as f64 * BLOCK_SIZE as f64 * bps;
-            let end = start + BLOCK_SIZE as f64 * bps;
-            if let Ok(mut time) = host_time.lock() {
-                time.ppq = start;
-                time.sample_pos = block as f64 * BLOCK_SIZE as f64;
+            let bps = 120.0 / 60.0 / 48_000.0;
+            let mut peak = 0.0f32;
+            for block in 0..64 {
+                let start = block as f64 * BLOCK_SIZE as f64 * bps;
+                let end = start + BLOCK_SIZE as f64 * bps;
+                let sample_pos = block as f64 * BLOCK_SIZE as f64;
+                let mut left = [0.0f32; BLOCK_SIZE];
+                let mut right = [0.0f32; BLOCK_SIZE];
+                track.render(
+                    BlockContext {
+                        start,
+                        end,
+                        beats_per_sample: bps,
+                        bpm: DEFAULT_BPM,
+                        sample_pos,
+                        frames: BLOCK_SIZE,
+                    },
+                    &mut left,
+                    &mut right,
+                );
+                for (l, r) in left.iter().zip(right.iter()) {
+                    peak = peak.max(l.abs()).max(r.abs());
+                }
             }
-            let mut left = [0.0f32; BLOCK_SIZE];
-            let mut right = [0.0f32; BLOCK_SIZE];
-            track.render(start, end, bps, BLOCK_SIZE, &mut left, &mut right);
-            for (l, r) in left.iter().zip(right.iter()) {
-                peak = peak.max(l.abs()).max(r.abs());
-            }
-        }
+            peak
+        };
 
         #[cfg(windows)]
         unsafe {

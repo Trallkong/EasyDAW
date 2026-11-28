@@ -8,8 +8,7 @@ license = "MIT"
 cpal = "0.18.2"
 crossbeam-channel = "0.5"
 gpui = "0.2.2"
-rfd = "0.15"
-vst = "0.4.0"
+vst3-host = { version = "0.11.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Com"] }

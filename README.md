@@ -1,8 +1,8 @@
 # easy_daw
 
-一个用 [GPUI](https://gpui.rs) 写的最小 DAW 原型：4 条音轨、钢琴卷帘（音符摆放）、4 小节循环播放，以及 **VST2 乐器插件** 支持。
+一个用 [GPUI](https://gpui.rs) 写的最小 DAW 原型：4 条音轨、钢琴卷帘（音符摆放）、4 小节循环播放，以及 **VST3 乐器插件** 支持。
 
-![layout](https://img.shields.io/badge/UI-GPUI%200.2-4F8DF7) ![audio](https://img.shields.io/badge/audio-cpal-45C486) ![vst](https://img.shields.io/badge/plugin-VST2%20%28x64%29-FF9A4D)
+![layout](https://img.shields.io/badge/UI-GPUI%200.2-4F8DF7) ![audio](https://img.shields.io/badge/audio-cpal-45C486) ![vst3](https://img.shields.io/badge/plugin-VST3%20%28x64%29-FF9A4D)
 
 ![easy_daw 主界面](docs/screenshot.png)
 
@@ -25,10 +25,10 @@
 - **4 条音轨**，每条音轨可独立静音、独立加载插件。
 - **撤销/重做**：`Ctrl+Z` / `Ctrl+Shift+Z`（也支持 `Ctrl+Y`），覆盖音符编辑和 BPM 修改；一次拖动只记为一步。
 - **内置合成器**：32 复音、ADSR、立体声展开，开箱即用。
-- **VST2 乐器宿主**
-  - 每个音轨可加载一个 64 位 VST2 `.dll` 乐器
-  - 在右侧以步进控件调整插件参数
-  - 音符事件以 sample offset 形式发送给插件，带 BPM / 播放位置的宿主时间信息
+- **VST3 乐器宿主**
+  - 每个音轨可加载一个 64 位 VST3 `.vst3` 乐器 bundle
+  - 通过 `vst3-host` 读取插件元数据和参数，并在右侧以步进控件调整
+  - MIDI 音符以 sample offset 形式发送，同时向插件提供 BPM、拍号和播放位置
   - 插件加载、渲染、参数读写全部在独立音频引擎线程中完成
 - **演示工程**：内置 Lead / Bass 两个声部的示例音符，打开即可 Play。
 
@@ -40,10 +40,10 @@
 cargo run --release
 ```
 
-也可以把 VST2 插件路径作为第一个参数，启动时自动加载到第一条音轨：
+也可以把 VST3 插件 bundle 路径作为第一个参数，启动时自动加载到第一条音轨：
 
 ```powershell
-cargo run --release -- "C:\VST\YourInstrument_x64.dll"
+cargo run --release -- "C:\Program Files\Common Files\VST3\YourInstrument.vst3"
 ```
 
 > 第一次编译 GPUI 需要几分钟。
@@ -60,19 +60,21 @@ cargo run --release -- "C:\VST\YourInstrument_x64.dll"
 | 撤销 | `Ctrl+Z` |
 | 重做 | `Ctrl+Shift+Z` 或 `Ctrl+Y` |
 
-### 加载 VST2 插件
+### 加载 VST3 插件
 
 1. 左侧选一条音轨。
-2. 右侧点击 **Load VST2…**，选择 64 位 VST2 乐器 `.dll`（例如 `C:\VST\YourInstrument_x64.dll`）。
+2. 右侧点击 **Load VST3…**，选择 64 位 VST3 乐器 bundle（例如 `C:\Program Files\Common Files\VST3\YourInstrument.vst3`）。
 3. 插件加载成功后音轨名称下方会显示插件名，右侧出现参数步进控制。
 4. 点 **Use Synth** 可以随时切回内置合成器。
+
+> Windows 上 VST3 通常是以 `.vst3` 结尾的 **文件夹**。文件选择器用于选择文件夹，请选择对应的 `.vst3` bundle；也可将完整路径作为命令行启动参数。
 
 ## 代码结构
 
 ```
 src/
   main.rs    GPUI 视图、钢琴卷帘交互、动态光标、TAP 测速、撤销/重做、VST 文件选择
-  engine.rs  音频线程、cpal 输出、音符调度、内置合成器、VST2 宿主
+  engine.rs  音频线程、cpal 输出、音符调度、内置合成器、VST3 宿主
 ```
 
 ### 测试
@@ -84,11 +86,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-可选：用真实 VST2 DLL 做离线渲染测试（需要给出一个不依赖额外预设或授权、能直接发声的插件）：
+可选：用真实 VST3 乐器做离线渲染测试（需要给出一个不依赖额外预设或授权、能直接发声的插件）：
 
 ```powershell
-$env:EASY_DAW_TEST_VST='C:\path\to\instrument.dll'
-cargo test vst_render_produces_audio -- --ignored --nocapture
+$env:EASY_DAW_TEST_VST3='C:\Program Files\Common Files\VST3\YourInstrument.vst3'
+cargo test vst3_render_produces_audio -- --ignored --nocapture
 ```
 
 ### 设计要点
@@ -96,17 +98,18 @@ cargo test vst_render_produces_audio -- --ignored --nocapture
 - 音频线程拥有所有 VST 实例，cpal 回调只从共享队列取样本。
 - UI 和音频线程通过 crossbeam channel 通信，播放位置通过原子变量读取。
 - 每个音频块的音符 on/off 事件按采样偏移排序后发送，VST 插件通过 `processReplacing` 渲染。
-- VST 插件通过 `vst` crate（VST 2.4）加载；宿主实现提供 tempo / PPQ / loop 等 `TimeInfo`。
+- VST3 插件通过 `vst3-host`（底层为 `vst3` COM 绑定）加载；宿主通过 VST3 `ProcessContext` 提供 tempo、拍号和播放位置。
 - 修改音符时会替换该音轨的整个音符序列，并向插件发送 all-notes-off，避免挂音。
 - 撤销/重做保存所有音轨音符与 BPM 的快照；一次拖动作为一个事务提交，最多保留 100 步。
 - 悬停光标和点击操作共用同一套音符命中判断，确保“调整长度”提示与实际拖动行为一致。
 
 ## 已知限制（这是“最小 DAW”，不是完整工作站）
 
-- 只支持 **VST2**；不支持 VST3、AU、CLAP。
+- 只支持 **VST3**；VST2、AU、CLAP 均不支持。
 - 只支持 **64 位**插件（宿主是 x64 进程）。
 - 没有嵌入原生插件编辑器窗口，参数通过右侧步进控件调节。
-- 插件是否发声取决于插件自身。某些随商业 DAW 捆绑、依赖专用宿主扩展/工厂预设/授权的插件可能可以加载并显示参数，但保持静音；请优先使用可独立运行的第三方 VST2 乐器。
+- 插件在宿主进程内加载；如果插件崩溃，主程序也会退出。`vst3-host` 的进程隔离模式尚未启用。
+- 插件是否发声取决于插件自身。某些随商业 DAW 捆绑、依赖专用宿主扩展/工厂预设/授权的插件可能可以加载并显示参数，但保持静音；请优先使用可独立运行的第三方 VST3 乐器。
 - 没有音频轨录音、音频剪辑、MIDI 输入/导出、工程保存、混音台、自动化和插件扫描。
 - 撤销/重做只覆盖音符编辑与 BPM；播放头、轨道选择、静音和插件状态不会写入历史。
 - 每次修改音符会重发整条音轨的 note list；对小型工程足够，大规模工程需要增量更新。
@@ -123,7 +126,7 @@ cargo test vst_render_produces_audio -- --ignored --nocapture
 
 ## 说明
 
-`vst` crate 已停止维护，但它的 VST2 宿主接口足够支撑一个可运行的教学型最小 DAW。如果要做长期项目，建议迁移到 VST3（`vst3` / `vst3-sys`）或 CLAP。
+本项目已移除停止维护的 `vst`（VST2）依赖，改用基于现代 VST3 绑定的 `vst3-host`。当前只启用其核心宿主能力，未启用 CPAL 后端、进程隔离和插件编辑器嵌入。
 
 ## 许可证
 
